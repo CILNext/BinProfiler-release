@@ -16,6 +16,7 @@ BinProfiler 是一个基于 Frida 的二进制插桩工具，用于性能分析�
 - [运行原理](#运行原理)
 - [Trace 功能说明](#trace-功能说明)
 - [Elfgen 功能说明](#elfgen-功能说明)
+- [Trace 查询导出功能说明](#trace-查询导出功能说明)
 - [指令数统计功能说明](#指令数统计功能说明)
 - [常见问题与排查](#常见问题与排查)
 
@@ -122,6 +123,8 @@ ls binprofiler-vX.Y.Z
   （`48bit-merge/`）；完整说明见 [Elfgen 功能说明](#elfgen-功能说明)的选项说明
 - `--gen39bit`：Trace 成功后自动调用 `elfgen` 时，在 48-bit 产物之外额外生成 39-bit VA
   切片（`39bit/` 目录）（**开发中的实验特性**）；完整说明见 [Elfgen 功能说明](#elfgen-功能说明)
+- `--dump sql` / `--dump txt`：Trace 成功后把结果导出成可查询的文件；不带 `--emit-elf` 时只导出、
+  不生成 ELF（见 [Trace 查询导出功能说明](#trace-查询导出功能说明)）
 
 ### Trace 输出文件
 
@@ -380,6 +383,8 @@ Vector Length 的系统调用。
 - `--gen39bit`：48-bit 发射完成后运行 39-bit 生成序列，产出 `39bit/` 目录；配合
   `--merge-elf` 时另有 `39bit-merge/`（见下方 39-bit VA 切片功能）（**开发中的实验特性**；
   旧名 `--to39bit` 已移除，传入会报未知选项）
+- `--dump sql` / `--dump txt`：生成 ELF 的同时导出可查询的文件
+  （见 [Trace 查询导出功能说明](#trace-查询导出功能说明)）
 - `--compensate-dczva`：把 `DC ZVA` 替换为可移植的软件清零 store
 - `-q/--quiet`：抑制终端输出，`host.log` 仍完整记录
 
@@ -491,6 +496,365 @@ Trace 本身能否正常生成和运行，再排查 39-bit 投影引入的差异
   代码区域时，优先参考这个文件。
 - `host.log`：本次 `elfgen` 的主机侧日志，包含参数、补偿统计、输出文件路径和错误信息；
   Trace 自动调用 Elfgen 时，同一日志还会记录 Trace 的注入与采集信息。
+
+</details>
+
+## Trace 查询导出功能说明
+
+`trace` 和 `elfgen` 都支持 `--dump` 选项，把 Trace 重放一遍并导出成可以直接查询的文件，用于分析
+Trace 中的访存和分支行为。`--dump` 的值只能是 `sql` 或 `txt`（小写）：
+
+- `--dump sql`：导出 SQLite 数据库 `<output-dir>/<stem>.db`，用 SQL 查询
+- `--dump txt`：导出逐条指令的文本 `<output-dir>/<stem>.txt`，每条执行指令占一行
+
+`<stem>` 是 trace 文件名去掉 `.bpraw`，例如 `binprofiler-trace-12345-12345`。导出文件直接放在输出
+目录下，不建子目录。
+
+`--dump` 与生成 ELF 相互独立：`elfgen --dump sql` 照常生成 ELF，并多导出一份库；`trace --dump sql`
+不带 `--emit-elf` 时只导出，不生成 ELF。`--dump` 不能与 `--count-only` 同用。
+
+### 常见用法
+
+```sh
+# 1. 从已有 Trace 生成 ELF，同时导出 SQLite 库
+./binprofiler elfgen ./out/binprofiler-trace-12345-12345.bpraw --dump sql
+
+# 2. 只导出到 End PC 的截断范围（规则同 --end-pc）
+./binprofiler elfgen ./out/binprofiler-trace-12345-12345.bpraw \
+  --end-pc 0x7f00123489ab \
+  --dump sql
+
+# 3. Trace 采集成功后直接导出，不生成 ELF
+./binprofiler trace 12345 --dump sql
+
+# 4. 用 sqlite3 命令行查询
+sqlite3 ./out/binprofiler-trace-12345-12345.db \
+  "SELECT printf('0x%x', pc) AS pc, mnemonic, op_str FROM insn LIMIT 10"
+```
+
+数据库在写入期间名为 `<stem>.db.partial`，全部写完并建好索引后才改名为 `<stem>.db`。如果看到
+`.partial` 文件，说明那次导出中途失败，文件不完整。
+
+数据库可以用 `sqlite3` 命令行或 Python 标准库的 `sqlite3` 模块打开，不需要额外依赖：
+
+```python
+import sqlite3
+
+# 只读打开：不会误改数据库，多个脚本可以同时读
+db = sqlite3.connect("file:./out/binprofiler-trace-12345-12345.db?mode=ro", uri=True)
+
+for seq, pc, mnem, op_str, addr, size, val in db.execute("""
+    SELECT m.seq, i.pc, i.mnemonic, i.op_str, m.addr, m.size, m.value
+    FROM mem m
+    JOIN insn i ON i.id = m.insn_id
+    WHERE m.addr = ?
+    ORDER BY m.seq
+    LIMIT 10
+""", (0xfffff7d1fcc8,)):
+    # 8 字节及以下按小端整数解码，更宽（NEON/SVE）按原始 hex 显示
+    val_text = hex(int.from_bytes(val, "little")) if len(val) <= 8 else val.hex()
+    print(f"seq={seq} pc=0x{pc:x} {mnem} {op_str:24s} addr=0x{addr:x}[{size}] val={val_text}")
+```
+
+<details>
+<summary>表结构</summary>
+
+数据库包含三张表和一个索引：
+
+- `insn`：去重后的指令身份，只收录被 `mem` 或 `branch` 引用过的指令
+- `mem`：每个访存事实一行
+- `branch`：每次分支执行一行（不含 `svc`）
+
+```sql
+CREATE TABLE insn(
+  id       INTEGER PRIMARY KEY,
+  pc       INTEGER,   -- 48 位有效指令地址
+  opcode   INTEGER,   -- 32 位指令字（非负整数）
+  mnemonic TEXT,      -- 反汇编助记符（Capstone 优先，解不出时回落统一解码表）
+  op_str   TEXT       -- 反汇编操作数（PC 相对指令已带解析后的目标地址）
+);
+
+CREATE TABLE mem(
+  seq       INTEGER,  -- 动态指令序号，从 0 起按 replay 执行序递增（含独占窗展开步）
+  insn_id   INTEGER,  -- 关联 insn.id
+  kind      INTEGER,  -- 0=load, 1=store(生效写), 2=atomic, 3=dc zva, 4=failed_stxr
+  addr      INTEGER,  -- 低 48 位有效虚拟地址（已剥高 16 位 PAC/TBI 标签）
+  size      INTEGER,  -- 本次访存事实的字节数
+  value     BLOB,     -- 原始内存字节（小端序）：load 读值 / store 写值 / atomic 旧值 / dczva 全零 / failed_stxr 拟写值
+  new_value BLOB,     -- 仅 atomic(kind=2)：写回内存的新值，其余 kind 为 NULL
+  flags     INTEGER,  -- 位掩码：bit0(1)=独占访问, bit1(2)=失败 stxr, bit2(4)=原始地址高 16 位非零(PAC/TBI)
+  comp      INTEGER,  -- 仅 load/atomic（其余 NULL），per-fact 48bit replay 补偿判定：
+                      --   0=clean(干净), 1=compensated(需补偿), 2=initial(首触归入初始内存), 3=mixed(既有失配又有初像)
+  dead      INTEGER   -- 仅 load/atomic（其余 NULL）：1=本次 load 值无人使用(按次豁免不补偿), 0=活
+);
+
+CREATE TABLE branch(
+  seq       INTEGER,  -- 动态指令序号（与 mem.seq 同口径）
+  insn_id   INTEGER,  -- 关联 insn.id
+  is_cond   INTEGER,  -- 1=条件分支 (b.cond/bc.cond/cbz/cbnz/tbz/tbnz), 0=无条件
+  kind      INTEGER,  -- 1=条件, 2=直接(b/bl), 3=间接(br/blr 及 PAC 变体), 4=返回(ret 及 PAC 变体)
+  taken     INTEGER,  -- 1=跳转, 0=未跳转（无条件分支恒为 1）
+  target_pc INTEGER   -- 实际执行的下一条指令 48 位 PC（末尾分支按语义推算，无法推算为 NULL）
+);
+
+CREATE INDEX idx_mem_addr_seq ON mem(addr, seq);
+```
+
+`comp` 是 48bit replay 阶段的判定，不含发射期 preload 融合带来的变化，也不含 39bit 的额外地址
+修复桩。
+
+</details>
+
+<details>
+<summary>查询口径</summary>
+
+查询前需要知道的几点：
+
+1. **十六进制**：`pc`、`addr`、`opcode`、`target_pc` 存的是整数。SQL 里用 `printf('0x%x', addr)`、
+   `printf('%08x', opcode)` 转成十六进制；Python 里直接用 `hex(addr)`。
+2. **字节序**：`value` 和 `new_value` 是 `BLOB`，即内存中的原始字节（小端序）。SQL 里用 `hex(value)`
+   查看；Python 里用 `int.from_bytes(val, "little")` 解成整数。
+3. **一条指令多行**：`ldp`、`stp`、NEON/SVE 的多寄存器访存，每个访存事实在 `mem` 里各占一行，
+   共用同一个 `seq`；`comp` 是按行判定的（例如 `ldp` 的两半可以一个是 0、一个是 1）。
+4. **失败的 `stxr` 单独归类**：`kind = 1` 只含真正生效的 store，失败的 `stxr` 是 `kind = 4`。
+   统计全部写内存事件（含原子写和 `dc zva`）时用 `kind IN (1, 2, 3)`。
+5. **能查到什么**：
+   - 能查：全部访存（地址、宽度、值、类型、补偿判定、dead load、独占/原子/PAC 标记），全部分支、
+     调用和返回（不含 `svc`），以及它们对应的指令反汇编。
+   - 查不到：既不访存也不跳转的普通指令不在数据库里，寄存器快照也不保存。需要完整的指令流时用
+     `--dump txt`。
+
+</details>
+
+<details>
+<summary>常用查询示例</summary>
+
+下面的 SQL 可以直接用于 `sqlite3` 命令行或 Python 的 `db.execute(...)`，把示例里的地址换成自己
+Trace 里的地址即可。
+
+### 访存热度
+
+访存类型分布：
+
+```sql
+SELECT kind, COUNT(*) AS accesses, SUM(size) AS total_bytes
+FROM mem
+GROUP BY kind
+ORDER BY kind;
+```
+
+热门 4KB 页 Top 20（区分读写次数；按 64 字节 cache line 统计时，把两处 `addr >> 12` 换成
+`addr >> 6`）：
+
+```sql
+SELECT printf('0x%x', (addr >> 12) << 12) AS page_base,
+       COUNT(*) AS total,
+       SUM(CASE WHEN kind = 0 THEN 1 ELSE 0 END) AS loads,
+       SUM(CASE WHEN kind IN (1, 2, 3) THEN 1 ELSE 0 END) AS writes
+FROM mem
+GROUP BY addr >> 12
+ORDER BY total DESC
+LIMIT 20;
+```
+
+### 定点追踪与数据来源回溯
+
+谁读写过某个精确地址（按执行时间顺序）：
+
+```sql
+SELECT m.seq, printf('0x%x', i.pc) AS pc, i.mnemonic, i.op_str,
+       m.kind, m.size, hex(m.value) AS val_hex,
+       hex(m.new_value) AS new_hex, m.comp, m.dead
+FROM mem m
+JOIN insn i ON i.id = m.insn_id
+WHERE m.addr = 0xfffff7d1fcc8
+ORDER BY m.seq;
+```
+
+谁碰过某个字节，包括用更宽的 8/16/64 字节访存覆盖到它的情况。地址下界要带一个最大访存宽度的窗口
+（标量/NEON 用 63，含 SVE 用 255），这样才能用上索引：
+
+```sql
+-- 假设目标地址 T = 0xfffff7d1fcc8，窗口取 63 字节（SVE 可改 255）
+SELECT m.seq, printf('0x%x', i.pc) AS pc, i.mnemonic, i.op_str,
+       printf('0x%x', m.addr) AS addr, m.size, m.kind, hex(m.value) AS val_hex
+FROM mem m
+JOIN insn i ON i.id = m.insn_id
+WHERE m.addr BETWEEN (0xfffff7d1fcc8 - 63) AND 0xfffff7d1fcc8
+  AND m.addr + m.size > 0xfffff7d1fcc8
+ORDER BY m.seq;
+```
+
+数据来源回溯：第 62 条指令读地址 `0xffffffff8c60` 之前，最后一次写它的是谁：
+
+```sql
+SELECT m.seq, printf('0x%x', i.pc) AS pc, i.mnemonic, i.op_str,
+       m.kind, m.size, hex(COALESCE(m.new_value, m.value)) AS written_hex
+FROM mem m
+JOIN insn i ON i.id = m.insn_id
+WHERE m.addr = 0xffffffff8c60
+  AND m.seq < 62
+  AND m.kind IN (1, 2, 3)
+ORDER BY m.seq DESC
+LIMIT 1;
+```
+
+### 访问步长
+
+某条 load/store 指令连续访问的地址步长分布：
+
+```sql
+WITH s AS (
+  SELECT m.addr - LAG(m.addr) OVER (ORDER BY m.seq) AS stride
+  FROM mem m
+  JOIN insn i ON i.id = m.insn_id
+  WHERE i.pc = 0x43ba50
+)
+SELECT stride, COUNT(*) AS cnt
+FROM s
+WHERE stride IS NOT NULL
+GROUP BY stride
+ORDER BY cnt DESC
+LIMIT 10;
+```
+
+### 补偿与 dead load
+
+哪些 load 指令触发了补偿，按次数排序 Top 20：
+
+```sql
+-- comp = 1 (纯失配补偿) 或 3 (失配 + 初始内存混合)
+SELECT printf('0x%x', i.pc) AS pc, printf('%08x', i.opcode) AS opcode,
+       i.mnemonic, i.op_str,
+       COUNT(*) AS comp_hits,
+       SUM(CASE WHEN m.comp = 3 THEN 1 ELSE 0 END) AS mixed_hits
+FROM mem m
+JOIN insn i ON i.id = m.insn_id
+WHERE m.comp IN (1, 3)
+GROUP BY m.insn_id
+ORDER BY comp_hits DESC
+LIMIT 20;
+```
+
+Dead load 汇总，按指令统计各有多少次是 dead、多少次有人使用：
+
+```sql
+SELECT printf('0x%x', i.pc) AS pc, i.mnemonic, i.op_str,
+       SUM(CASE WHEN m.dead = 1 THEN 1 ELSE 0 END) AS dead_cnt,
+       SUM(CASE WHEN m.dead = 0 THEN 1 ELSE 0 END) AS live_cnt,
+       COUNT(*) AS total_cnt
+FROM mem m
+JOIN insn i ON i.id = m.insn_id
+WHERE m.dead IS NOT NULL
+GROUP BY m.insn_id
+HAVING dead_cnt > 0
+ORDER BY dead_cnt DESC
+LIMIT 20;
+```
+
+独占访存、原子操作、失败的 `stxr`、带 PAC/TBI 高位标记的地址各有多少：
+
+```sql
+SELECT
+  SUM(CASE WHEN (flags & 1) != 0 THEN 1 ELSE 0 END) AS exclusive_cnt,
+  SUM(CASE WHEN kind = 4 THEN 1 ELSE 0 END)         AS failed_stxr_cnt,
+  SUM(CASE WHEN kind = 2 THEN 1 ELSE 0 END)         AS atomic_cnt,
+  SUM(CASE WHEN (flags & 4) != 0 THEN 1 ELSE 0 END) AS high_tag_addr_cnt
+FROM mem;
+```
+
+### 分支
+
+各类分支总览（条件、直接、间接、返回，各有多少次跳转和未跳转）：
+
+```sql
+SELECT
+  CASE kind
+    WHEN 1 THEN 'cond'
+    WHEN 2 THEN 'direct(b/bl)'
+    WHEN 3 THEN 'indirect(br/blr)'
+    WHEN 4 THEN 'ret'
+  END AS branch_type,
+  taken,
+  COUNT(*) AS cnt
+FROM branch
+GROUP BY kind, taken
+ORDER BY kind, taken;
+```
+
+最热的条件分支及跳转率 Top 20：
+
+```sql
+SELECT printf('0x%x', i.pc) AS pc, i.mnemonic, i.op_str,
+       COUNT(*) AS execs,
+       SUM(b.taken) AS taken_cnt,
+       COUNT(*) - SUM(b.taken) AS not_taken_cnt,
+       ROUND(100.0 * SUM(b.taken) / COUNT(*), 2) AS taken_pct
+FROM branch b
+JOIN insn i ON i.id = b.insn_id
+WHERE b.is_cond = 1
+GROUP BY b.insn_id
+ORDER BY execs DESC
+LIMIT 20;
+```
+
+间接跳转的目标数 Top 20（虚函数表、函数指针分派）：
+
+```sql
+SELECT printf('0x%x', i.pc) AS pc, i.mnemonic, i.op_str,
+       COUNT(*) AS execs,
+       COUNT(DISTINCT b.target_pc) AS distinct_targets
+FROM branch b
+JOIN insn i ON i.id = b.insn_id
+WHERE b.kind = 3
+GROUP BY b.insn_id
+ORDER BY distinct_targets DESC, execs DESC
+LIMIT 20;
+```
+
+</details>
+
+<details>
+<summary>TXT 格式</summary>
+
+`--dump txt` 的首行是 `#` 表头，之后每条执行指令一行，按执行顺序排列。每行是制表符分隔的指令序号、
+PC、指令字、反汇编，以及可选的事件段（下面为便于阅读用空格对齐，实际文件里是制表符）：
+
+```text
+# seq  pc      opcode    disasm         | event (bytes are little-endian raw hex)
+0     0x4000  b9400000  ldr w0, [x0]   | load addr=0x1000100 size=4 bytes=42000000 comp=compensated dead=0
+1     0x4004  f90003e0  str x0, [sp]   | store addr=0x1000000 size=8 bytes=0000000000000000
+2     0x4008  14000002  b #0x4010      | branch direct taken target=0x4010
+3     0x4010  54000041  b.ne #0x4018   | branch cond not_taken target=0x4014
+```
+
+- 既不访存也不跳转的指令，行尾没有事件段。
+- 访存事件：`load`、`store`、`atomic`、`dczva`、`failed_stxr` 之一，带地址、字节数和小端原始字节；
+  `load` 和 `atomic` 另带补偿判定（`comp`）和 dead load 标记（`dead`）。
+- 分支事件：`branch` 加类型（`cond`、`direct`、`indirect`、`ret`）和方向（`taken`、`not_taken`），
+  带目标 PC。
+
+</details>
+
+<details>
+<summary>大库性能建议</summary>
+
+- 导出时只建一个索引 `idx_mem_addr_seq`，用来控制写库耗时和文件大小。5000 万条指令的 Trace，库约
+  1.5 GB，写库约 1 分钟。
+- 精确地址查询、区间重叠查询、单个地址的访问间隔查询都能用上索引，毫秒级返回；按页或 cache line
+  统计热度这类全表聚合要扫全表，5000 万条的库约 3.5 秒。
+- 经常按指令 PC 或按指令序号（`seq`）的时间窗口查询时，可以给库补建索引，建一次永久生效：
+
+  ```sql
+  -- 频繁按指令 PC 查访存
+  CREATE INDEX IF NOT EXISTS idx_mem_insn_seq ON mem(insn_id, seq);
+
+  -- 频繁按 seq 时间窗口切片
+  CREATE INDEX IF NOT EXISTS idx_mem_seq ON mem(seq);
+  CREATE INDEX IF NOT EXISTS idx_branch_seq ON branch(seq);
+  ```
+
+- 用 `EXPLAIN QUERY PLAN` 可以检查一条查询是否用上了索引。
 
 </details>
 
