@@ -92,7 +92,7 @@ ls binprofiler-vX.Y.Z
 
 ```sh
 # Trace 成功后自动生成 ELF。默认采集 5,000 万条指令，
-# 并优先将指定的 End PC 作为切片结束位置。
+# 生成的 ELF 停在指定的 End PC。
 ./binprofiler --output-dir /tmp/binprofiler-replay trace 12345 \
   --trigger-pc 0x401000 \
   --end-pc 0x4019f0 \
@@ -109,7 +109,10 @@ ls binprofiler-vX.Y.Z
 - `--warmup-ms`：设置预热时间。初始翻译会将原始二进制转换为带插桩的代码，可能影响目标程序性能；预热期间不采集 Trace，以减少失真。默认值为 1 ms。
 - `--trigger-pc`（别名 `--start-pc`）/ `--trigger-hit`：在指定 PC 第 N 次命中后开始录制，推荐用于精确控制 Trace 的采集窗口。
 - `--trigger-timeout-s`：等待 Trigger PC 命中的最长时间，默认 10 s。
-- `--end-pc`：为 `elfgen` 提供优先的切片结束位置。若 End PC 位于热点循环中，会产生大量结束判断和补偿代码，可能影响切片代表性；建议选择大函数末尾等低频位置。
+- `--end-pc`：指定生成 ELF 的停止位置。Trace 本身不提前终止，该 PC 会写入 trace 头，`elfgen`
+  默认让生成的 ELF 停在该 PC（规则见 [Elfgen 功能说明](#elfgen-功能说明)的选项说明）。该 PC 在
+  Trace 中执行多次时需要选择停在第几次，建议选只执行少数几次的位置，如大函数末尾（见下方
+  End PC 选择原则）
 - `--trace-context-sve`：记录 SVE 寄存器初始值，默认关闭；目标程序包含 SVE 指令时需要开启。
 - `--trace-context-neon`：记录 NEON/FP 寄存器初始值，默认开启；仅在确认目标程序只含标量指令时才可关闭。
 - `--trace-jit`：用于存在自修改行为的目标程序，例如 Python 程序；尚未充分验证。
@@ -249,20 +252,26 @@ ffff9a100000-ffff9a200000 r-xp 00000000 00:32 9001 /usr/lib/libfoo.so
 - 如果使用裸 `0xADDR`，需自行确保它是运行时 PC。
 - 不要把 `objdump` 里看到的小地址直接写成裸地址，例如 `--trigger-pc 0x8d8`。
   这会被当作运行时地址 `0x8d8`，通常不会命中。
-- `end-pc` 仅为 `elfgen` 提供优先结束位置；Trace 本身仍由
-  `--instruction-limit` 停止。
+- `--end-pc` 不会提前终止 Trace（Trace 仍由 `--instruction-limit` 停止）；它写入 trace 头，
+  `elfgen` 默认让生成的 ELF 停在该 PC。
 
 </details>
 
 <details>
 <summary>End PC 选择原则</summary>
 
-基于 Trace 生成的 ELF 不是常规程序，没有天然的 `exit` 位置。BinProfiler 会在
-`end-pc` 对应的位置插入结束判断和补偿逻辑，用它作为 `elfgen` 优先选择的切片结束点。
+基于 Trace 生成的 ELF 不是常规程序，没有天然的 `exit` 位置。BinProfiler 让生成的 ELF 停在
+`end-pc` 处：效果等同于 Trace 在该 PC 的这一次执行之后就结束，`elfgen` 在截断后的 Trace 上
+计算结束判断和补偿逻辑。
 
 选择 `end-pc` 时最重要的原则是：**选择执行次数少、语义稳定、靠近目标片段结尾的指令**。
-不要将 `end-pc` 放在热点循环中；同一 PC 的命中次数越多，`elfgen` 需要区分和补偿的动态实例
-越多，`final_pc` 类补偿代码的开销也越高，生成的切片越容易失真。
+不要将 `end-pc` 放在热点循环中：命中次数多时，要先选停在第几次，容易选错；且截断点之前该 PC
+的命中次数越多，`elfgen` 需要区分和补偿的动态实例越多，`final_pc` 类补偿代码的开销也越高，
+生成的切片越容易失真。
+
+`end-pc` 在 Trace 中只执行一次时，生成的 ELF 直接停在那里。执行多次时，在终端交互下 `elfgen`
+会列出命中次数和每次命中时的动态指令数，要求选择停在第几次；在脚本、管道等非交互环境下默认
+停在最后一次，并给出警告。
 
 若仅在模拟器中运行 39-bit nofinal 版本，可按模拟指令数截断执行，无需指定 final PC。
 
@@ -328,6 +337,8 @@ Vector Length 的系统调用。
 - 输出目录是 `./out`
 - 输入文件是已有的 `.bpraw`
 - 生成的 ELF 会根据 trace 内容自动命名并写入输出目录
+- trace 头里记录了 end PC（采集时指定了 `--end-pc`）时，生成的 ELF 停在该 PC；否则运行到
+  trace 的最后一条指令
 
 ### 常见用法
 
@@ -335,12 +346,20 @@ Vector Length 的系统调用。
 # 1. 从已有 Trace 生成 ELF
 ./binprofiler elfgen ./out/binprofiler-trace-12345-12345.bpraw
 
-# 2. 生成 39-bit VA 切片
+# 2. 让生成的 ELF 停在指定 PC；该 PC 在 Trace 中执行多次时，交互终端会询问停在第几次
+./binprofiler elfgen ./out/binprofiler-trace-12345-12345.bpraw \
+  --end-pc 0x7f00123489ab
+
+# 3. 取消截断，生成的 ELF 运行到 trace 的最后一条指令
+./binprofiler elfgen ./out/binprofiler-trace-12345-12345.bpraw \
+  --ignore-end-pc
+
+# 4. 生成 39-bit VA 切片
 ./binprofiler --output-dir /tmp/binprofiler-39bit elfgen \
   ./out/binprofiler-trace-12345-12345.bpraw \
   --gen39bit
 
-# 3. 合并 segment，降低 Program Header 数量（适用条件见选项说明）。
+# 5. 合并 segment，降低 Program Header 数量（适用条件见选项说明）。
 ./binprofiler elfgen ./out/binprofiler-trace-12345-12345.bpraw \
   --merge-elf
 ```
@@ -348,7 +367,12 @@ Vector Length 的系统调用。
 <details>
 <summary>选项说明</summary>
 
-- `--ignore-end-pc`：忽略 trace 里的 `end-pc` 标记，让 `elfgen` 只按 instruction-limit 回退策略选择结束位置（**强烈不建议使用**）
+- `--end-pc`：指定生成 ELF 的停止位置，优先于 trace 头里记录的 end PC。只接受裸运行时地址
+  `0xADDR`（不支持 `MODULE:0xADDR`），且需 4 字节对齐。该 PC 在 Trace 中没有出现时给出警告，
+  改为运行到 trace 的最后一条指令
+- `--ignore-end-pc`：取消截断，replay 覆盖整条 trace，生成的 ELF 运行到 trace 的最后一条指令
+  （结束位置的选取与没有 end PC 时相同）。不使用任何 end PC：既不看 trace 头里记录的，也不能与
+  `--end-pc` 同用，同时给出会直接报错
 - `--merge-elf`：额外生成一份合并 PT_LOAD 的变体，输出在 `48bit-merge/` 目录，与 `48bit/`
   常规产物并存（合并 pass 的 PT_LOAD 目标数固定为 70）。用于满足 Linux 7.0 之前内核对
   Program Header Table 大小不超过 4 KiB 的限制；Linux 7.0 及以上无需使用此选项。
